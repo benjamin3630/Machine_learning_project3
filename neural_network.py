@@ -6,12 +6,14 @@ import torch
 import torch.nn as nn
 
 from torch.utils.data import Dataset, DataLoader
-from torch.nn.utils.rnn import pad_sequence, pack_padded_sequence
+from torch.nn.utils.rnn import pad_sequence, pack_padded_sequence, pad_packed_sequence
 
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 
 import starter_code as sc
+
+import torch.nn.modules as nn
 
 """
 Un Neural Network est un algorithme qui apprend automatiquement
@@ -141,7 +143,7 @@ def build_sequences(tracks, track_ids):
 
         sequence = create_sequence(track)
 
-        sequences.append(sequence)
+        sequences.append(torch.tensor(sequence, dtype=torch.float32))
 
     return sequences
 
@@ -198,7 +200,7 @@ class VesselDataset(Dataset):
 # GESTION DES SEQUENCES DE LONGUEURS DIFFERENTES
 # ==========================================
 
-def collate_fn(batch):
+"""def collate_fn(batch):
 
     sequences = [item[0] for item in batch]
 
@@ -214,7 +216,7 @@ def collate_fn(batch):
 
         return padded_sequences, lengths, static, labels
 
-    return padded_sequences, lengths, static
+    return padded_sequences, lengths, static"""
 
 
 # ==========================================
@@ -311,5 +313,92 @@ def prepare_all_data(train_tracks, train_static, train_labels):
 
 #-----------------------------------------------------------------------------------------
 
+
+
+
+
+class VesselRNN(nn.Module): # convention pyTorch : se baser sur nn.Module (voir projet pacman d'intro a l'ia, on avait fait ça (fichier architecture.py))
+    def __init__(self, input_size=11, hidden_size=32, num_layers=1):#, output_size=10):
+        super(VesselRNN, self).__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+
+        # GRU layer
+        self.gru = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, bidirectional=False, dropout=0.2) # batch_first permet d'utiliser un truc de forme (batch_size, seq, features)
+        # batch first permet d'utiliser un truc de forme (batch_size, seq, features)
+        # input size = 11 par défaut : nombre de features dans une track sequence (voir fonction create_sequences)
+        # hidden size: j'ai mis 32 mais on peut tester d'autres valeurs
+        # num_layers = 1 : a investiguer
+        # je suis pas sur mais je pense que on regarde le temps qui s'écoule donc dans un seul sens
+        #  dropout=0.2, a tester, a priori c'est pour regler a quel point il retient l'info entre les elements du track
+
+        self.static_net = nn.Sequential(
+            nn.Linear(2, 16),  # multilayer perceptron avec 2 input (largeur et longueur) et 16 paramètres cachés
+            nn.ReLU()          # fonction d'activation
+            )
+
+        
+    def forward(self, x, lengths):
+            packed_sequences = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+            
+            packed_output, hidden = self.gru(packed_sequences)  # [0] donne output et [1] donne le hidden state
+
+            # on donne les packed sequence donc le GRU sait ou s'arrête chaque séquence
+            # il place le resultat, indépedant de la longueur de la track, dans hidden[-1]
+            # (dans output il y a les 32 params A CHAQUE ETAPE donc ça fait taille 37 puisque c'est paddé)
+            # (mais nous on veut juste les 32 paramètres à la fin, juste après le dernier track non nul, et ça se trouve dans hidden[-1])
+
+            result_gru = hidden[-1]
+
+            
+            #output, output_lengths = pad_packed_sequence(packed_output, batch_first=True)
+
+            return result_gru
+
+
+
+
+
+# principe de foncitonnement :
+# 1. on pad les track d'entrée : ça ajoute des 0 sur les tracks qui sont plus courtes que la track de longueur
+#    max, ce qui permet d'avoir un tensor pytorch de dimension uniforme (sinon on peut pas créer le tenseur)
+# 2. on sépare en batch (à implementer)
+# 3. on envoie un batch (=un certain nombre de track) dans forward, ce qui donne l'output du modele
+# 4. dans le forward on utilse pack_padded_sequences, ça permet de dire au GRU d'ignorer les 0 dans le tenseur
+# 5. on calcule la loss du batch
+# 6. on utilise cette loss pour modifier les parametres
+
+
+
+
+
+
+
+
 if __name__ == "__main__":
     sequences, static_data, static_missing, labels, label_encoder, class_names, train_idx, val_idx = prepare_all_data(train_tracks, train_static, train_labels)
+    print("sequences[0] : ")
+
+
+    print(f'{static_data.shape = }')
+    print(f'{static_missing.shape = }')
+
+
+    # creer des padded_sequence, en gros ça uniformise la longuer de chaque track 
+    # (mettre des 0 pour les tracks qui sont plus courtes que la plus longue track)
+    padded_sequences = pad_sequence(sequences, batch_first=True)
+    print(padded_sequences.shape)
+
+    sequence_lengths = torch.tensor([len(seq) for seq in sequences])
+    # print(sequence_lengths[0:5])
+
+
+    rnn = VesselRNN(input_size=11, hidden_size=32, num_layers=1)
+
+    # input = torch.tensor(sequences[0], dtype=torch.float32).unsqueeze(0) # on rajoute une dimension pour le batch size
+    # print(f'{input.shape = }')
+
+    output = rnn.forward(padded_sequences, sequence_lengths) # on rajoute une dimension pour le batch size
+
+    print(output.shape)
+    
