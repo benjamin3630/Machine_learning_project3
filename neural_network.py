@@ -10,12 +10,12 @@ from torch.nn.utils.rnn import pad_sequence, pack_padded_sequence, pad_packed_se
 
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.metrics import confusion_matrix, f1_score
+from sklearn.metrics import confusion_matrix, classification_report, f1_score
 from sklearn.impute import SimpleImputer
+from sklearn.utils.class_weight import compute_class_weight
 
 import starter_code as sc
 
-import torch.nn.modules as nn
 
 """
 Un Neural Network est un algorithme qui apprend automatiquement
@@ -334,6 +334,31 @@ def normalize_data(sequences, static_data, train_idx, val_idx):
     return normalized_sequences, normalized_static, trajectory_scaler, static_scaler
 
 
+# AJOUT DES INDICATEURS DE VALEURS MANQUANTES
+def add_static_missing(static_data, static_missing):
+    """
+    Combine les dimensions des bateaux avec les
+    indicateurs de valeurs manquantes.
+    """
+
+    static_features = pd.concat(
+        [
+            static_data[["length", "width"]],
+            static_missing[["length", "width"]]
+        ],
+        axis=1
+    )
+
+    # Renommer les colonnes pour plus de clarté
+    static_features.columns = [
+        "length",
+        "width",
+        "length_missing",
+        "width_missing"
+    ] # crée un tableaud de 4 colonnes
+
+    return static_features.astype(np.float32)
+
 #-----------------------------------------------------------------------------------------
 # ==========================================
 # CONSTRUCTION DU MODELE
@@ -348,8 +373,8 @@ class VesselRNN(nn.Module): # convention pyTorch : se baser sur nn.Module (voir 
         self.hidden_size = hidden_size
         self.num_layers = num_layers
 
-        # GRU layer
-        self.gru = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, bidirectional=False) #, dropout=0.2) # batch_first permet d'utiliser un truc de forme (batch_size, seq, features)
+        """ de GRU à BiGRU, juste changer le dersnier argument en TRUE"""
+        self.gru = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, bidirectional=True) #, dropout=0.2) # batch_first permet d'utiliser un truc de forme (batch_size, seq, features)
         # batch first permet d'utiliser un truc de forme (batch_size, seq, features)
         # input size = 11 par défaut : nombre de features dans une track sequence (voir fonction create_sequences)
         # hidden size: j'ai mis 32 mais on peut tester d'autres valeurs
@@ -358,44 +383,48 @@ class VesselRNN(nn.Module): # convention pyTorch : se baser sur nn.Module (voir 
         #  dropout=0.2, a tester, a priori c'est pour regler a quel point il retient l'info entre les elements du track
 
         self.static_net = nn.Sequential(
-            nn.Linear(2, 16),  # multilayer perceptron avec 2 input (largeur et longueur) et 16 paramètres cachés
+            nn.Linear(4, 16),  # multilayer perceptron avec 4 input (largeur et longueur + ceux manquants) et 16 paramètres cachés
             nn.ReLU()          # fonction d'activation
             )
 
         # Fusion des deux branches
         self.classifier = nn.Sequential(
-            nn.Linear(32 + 16, 32),
+            #nn.Linear(32 + 16, 32),        # GRU
+            nn.Linear(64 + 16, 32),         # BiGRU
             nn.ReLU(),
             nn.Linear(32, 6) # 6 = nombre de classe de bateaux
         )
 
         
     def forward(self, x, lengths, static):
-            # BRANCHE 1 : TRAJECTOIRE (=GRU)
-            packed_sequences = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
-            
-            packed_output, hidden = self.gru(packed_sequences)  # [0] donne output et [1] donne le hidden state
+        # BRANCHE 1 : TRAJECTOIRE (=GRU)
+        packed_sequences = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+        
+        packed_output, hidden = self.gru(packed_sequences)  # [0] donne output et [1] donne le hidden state
 
-            # on donne les packed sequence donc le GRU sait ou s'arrête chaque séquence
-            # il place le resultat, indépedant de la longueur de la track, dans hidden[-1]
-            # (dans output il y a les 32 params A CHAQUE ETAPE donc ça fait taille 37 puisque c'est paddé)
-            # (mais nous on veut juste les 32 paramètres à la fin, juste après le dernier track non nul, et ça se trouve dans hidden[-1])
+        # on donne les packed sequence donc le GRU sait ou s'arrête chaque séquence
+        # il place le resultat, indépedant de la longueur de la track, dans hidden[-1]
+        # (dans output il y a les 32 params A CHAQUE ETAPE donc ça fait taille 37 puisque c'est paddé)
+        # (mais nous on veut juste les 32 paramètres à la fin, juste après le dernier track non nul, et ça se trouve dans hidden[-1])
 
-            result_gru = hidden[-1]
-            
-            #output, output_lengths = pad_packed_sequence(packed_output, batch_first=True)
+        #result_gru = hidden[-1]    # GRU
+        result_gru = torch.cat((hidden[-2], hidden[-1]), dim=1)     # BiGRU
+        
+        #output, output_lengths = pad_packed_sequence(packed_output, batch_first=True)
 
-            # BRANCHE 2 : DIMENSIONS (=statique)
-            result_static = self.static_net(static)
+        # BRANCHE 2 : DIMENSIONS (=statique)
+        result_static = self.static_net(static)
 
-            # Fusion des deux branches
-            combined = torch.cat((result_gru, result_static), dim=1) # torch.cat() concatène les deux vecteurs.
-            # dim=1 signifie qu'on les assemble horizontalement, pour chaque bateau.
-            # 32 (GRU) + 16 (statique) = 48-> correspond vecteurs dusionnés 
+        # Fusion des deux branches
+        combined = torch.cat((result_gru, result_static), dim=1) # torch.cat() concatène les deux vecteurs.
+        # dim=1 signifie qu'on les assemble horizontalement, pour chaque bateau.
+        # 32 (GRU) + 16 (statique) = 48-> correspond vecteurs dusionnés 
+        # 64 (BiGRU) + 16 (statique) = 80-> correspond vecteurs dusionnés 
+                    
+        output = self.classifier(combined) # renvoie 6 sorties (type bateaux)
+        
+        return output
 
-            output = self.classifier(combined) # renvoie 6 sorties (type bateaux)
-            
-            return output
    
 
 
@@ -468,7 +497,8 @@ def create_data_loaders(sequences, static_data, labels, train_idx, val_idx, batc
 # ENTRAINEMENT DU MODELE
 # ==========================================
 
-def train_model(train_loader, val_loader, num_epochs=20):
+
+def train_model(train_loader, val_loader, labels, train_idx, num_epochs=20):
     """
     Objectif : faire apprendre au réseau à reconnaître 
                 les types de bateaux à partir des trajectoires AIS  
@@ -482,7 +512,7 @@ def train_model(train_loader, val_loader, num_epochs=20):
     
     # Fonction de perte : mesure l'erreur de classification.
     criterion = nn.CrossEntropyLoss()
-
+        
     # Optimiseur : ajuste les poids du réseau pour réduire l'erreur.
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)    
 
@@ -518,6 +548,9 @@ def train_model(train_loader, val_loader, num_epochs=20):
         correct = 0
         total = 0
 
+        val_true = []
+        val_preds = []
+
         # Boucle de validation
         with torch.no_grad():
 
@@ -533,12 +566,16 @@ def train_model(train_loader, val_loader, num_epochs=20):
                 correct += (predictions == labels).sum().item()
                 total += labels.size(0)
 
+                val_true.extend(labels.cpu().numpy())
+                val_preds.extend(predictions.cpu().numpy())
+
         average_val_loss = val_loss / len(val_loader)
         accuracy = correct / total
 
-        #f1_macro = f1_score(val_true, val_preds, average="macro", zero_division=0)
+        # F1 = qualité et précision du modèle
+        f1_macro = f1_score(val_true, val_preds, average="macro", zero_division=0)
         # intéressant pour vérifier que ton modèle reconnaît correctement les six types de bateaux.
-        #f1_weighted = f1_score(val_true, val_preds, average="weighted", zero_division=0)
+        f1_weighted = f1_score(val_true, val_preds, average="weighted", zero_division=0)
         # ait une moyenne en tenant compte du nombre d'exemples dans chaque classe.
         
         print(
@@ -546,8 +583,8 @@ def train_model(train_loader, val_loader, num_epochs=20):
             f"- Train loss: {average_loss:.4f} "
             f"- Val loss: {average_val_loss:.4f} "
             f"- Val accuracy: {accuracy:.2%}"
-            #f"- F1 macro: {f1_macro:.4f} "
-            #f"- F1 weighted: {f1_weighted:.4f}"
+            f"- F1 macro: {f1_macro:.4f} "
+            f"- F1 weighted: {f1_weighted:.4f}"
         )
 
     return model
@@ -621,17 +658,18 @@ Améliorer les modèle
        (les variables 
        n'ont pas les mêmes échelles 
        -> vitesse, distance, temps...)
-    2. Ajouter les données manquantes
+    2. Ajouter les données manquantes       Fait
        (mettre indicateurs de longueur
         et largeur manquante) 
-    3. Modifier GRU
-       (essayer GRU bidirectionnel)
+    3. Modifier GRU                         Fait mais improvement pas ouf (très léger)
+       (essayer GRU bidirectionnel
+       = BiGRU)
     4 .Gérer déséquilibre de ckasse
        (utiliser poids si des catégories
         sont sous-représentées)
 
-        
-Attention : static_data.fillna(0)
+GRU lit chaque trajectoire dans un seul sens (début vers fin)
+BiGRU lit la séquence dans les deux sens.
 """
 
 if __name__ == "__main__":
@@ -654,15 +692,15 @@ if __name__ == "__main__":
 
     # 2. Imputation des valeurs manquantes et Normalisation
     static_data, imputer = impute_static_data(static_data, train_idx)
-    print("\n========== VERIFICATION IMPUTATION ==========")
-    print("Valeurs manquantes restantes :")
-    print(static_data[["length", "width"]].isna().sum())
-    print("\nMédianes utilisées :")
-    print(imputer.statistics_)
-
     sequences, static_data, trajectory_scaler, static_scaler = normalize_data(sequences, static_data, train_idx, val_idx)
 
-    # 3. Création des DataLoaders
+    # 3. Ajout des indicateurs de valeurs manquantes
+    static_data = add_static_missing(
+        static_data,
+        static_missing
+    )
+
+    # 4. Création des DataLoaders
     train_loader, val_loader = create_data_loaders(
         sequences,
         static_data,
@@ -672,12 +710,18 @@ if __name__ == "__main__":
         batch_size=32
     )
 
-    # 4. Vérification du premier batch
+    # 5. Vérification du premier batch
     sequences_batch, lengths, static_batch, labels_batch = next(iter(train_loader))
 
-    # 5. Entraînement du modèle
-    model = train_model(train_loader, val_loader, num_epochs=20)
+    # 6. Entraînement du modèle
+    model = train_model(
+        train_loader,
+        val_loader,
+        labels,
+        train_idx,
+        num_epochs=20
+    )
 
-    # 5. Matrice de confusion
+    # 7. Matrice de confusion
     val_true, val_preds = get_predictions(model, val_loader)
     cm = matrice_confusion(val_true, val_preds, class_names)
